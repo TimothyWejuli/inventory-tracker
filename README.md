@@ -1,12 +1,14 @@
-# Inventory Tracker
+# AI Inventory Tracker with Azure Functions
 
-An event-driven inventory tracker deployed with Terraform on Azure. Sales are queued in Service Bus, a Python function updates stock in Azure SQL, secrets live in Key Vault, and an Azure OpenAI model is provisioned for restock recommendations that a Logic App is meant to email daily.
+An event-driven inventory tracker deployed with Terraform on Azure. Sales are queued in Service Bus, a Python function updates stock in Azure SQL, secrets live in Key Vault, and every morning a Logic App sends current stock to an Azure OpenAI model and emails the restock recommendation.
+
+**Video walkthrough:** [AI Inventory Tracker with Azure Functions (Loom)](https://www.loom.com/share/c0df3e09f24e49dcbf747e2fd1a233bf)
 
 ## The Business Problem This Lab Solves
 
 Small retailers often track stock in a spreadsheet that someone updates after the fact. Counts drift, a busy sales day can overwrite edits, and nobody notices a product running low until the shelf is empty. Reordering is a guess based on memory.
 
-This lab moves stock tracking into a pipeline: every sale becomes a message, a function applies it to a database, and low stock is flagged automatically. The OpenAI deployment and Logic App are the foundation for a daily restock recommendation email.
+This lab moves stock tracking into a pipeline: every sale becomes a message, a function applies it to a database, and low stock is flagged automatically. Every morning at 6:00 AM a Logic App reads stock levels, asks an Azure OpenAI model which products to reorder, and emails the answer.
 
 ## How This Lab Solves It
 
@@ -16,32 +18,14 @@ This lab moves stock tracking into a pipeline: every sale becomes a message, a f
 | Stock must update reliably after every sale | Python function `func-inventory-<name>` is triggered by the queue, decrements `CurrentStock`, writes a `StockMovements` row and logs a warning when stock is at or below `MinimumStock` | `function_app/process_sale.py` |
 | Inventory data needs a real database | Azure SQL server and `InventoryDB` (Basic), TLS 1.2 minimum | `azurerm_mssql_server`, `azurerm_mssql_database` |
 | Passwords and keys end up in code | SQL connection string, Service Bus connection, OpenAI key and endpoint stored as Key Vault secrets; RBAC authorization; web app and function app get `Key Vault Secrets User` through managed identities | `azurerm_key_vault_secret.*`, `azurerm_role_assignment.*` |
-| Reordering is guesswork | Azure OpenAI account with a `gpt-5-mini` deployment (`GlobalStandard`) for restock analysis | `azurerm_cognitive_deployment.gpt4o_mini` |
-| Nobody sees the daily picture | Logic App `la-restock-daily-<name>` created as the shell for a daily email, and Log Analytics `law-inventory-<name>` (30-day retention) | `azurerm_logic_app_workflow`, `azurerm_log_analytics_workspace` |
+| Reordering is guesswork | Azure OpenAI account with a `gpt-5-mini` deployment (`GlobalStandard`) that turns stock, minimums, lead times and 30-day sales into a reorder plan | `azurerm_cognitive_deployment.gpt4o_mini` |
+| Nobody sees the daily picture | Logic App `la-restock-daily-<name>` runs at 6:00 AM: SQL query → Azure OpenAI → Outlook email. Log Analytics `law-inventory-<name>` (30-day retention) | `azurerm_logic_app_workflow` (resource), workflow built in the Azure portal designer |
 
-**Status:** all resources below were created in `westus3` and showed `Succeeded` in `az resource list`. `InventoryDB` has been queried and holds five seeded products (see below). The Logic App workflow, the function code deployment and the OpenAI call have not been built or tested yet. See Follow-up Labs.
+**Status:** all resources were created in `westus3` and showed `Succeeded` in `az resource list`. `InventoryDB` holds five seeded products (see below). The daily Logic App workflow ran successfully end to end and delivered the restock email shown below. The sale-processing function code is written, but deploying it and testing a sale end to end is still a follow-up.
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    subgraph RG[rg-inventory-name]
-        SB[sbns-inventory<br/>queue: sale-events]
-        FN[func-inventory<br/>Python, Y1]
-        SQL[(sql-inventory<br/>InventoryDB)]
-        KV[kv-inventory<br/>RBAC secrets]
-        WEB[app-inventory<br/>Linux web app, B1]
-        AI[oai-inventory<br/>gpt-5-mini]
-        LA[la-restock-daily<br/>Logic App shell]
-        LAW[law-inventory<br/>Log Analytics]
-    end
-    Sale[Sale event] --> SB --> FN --> SQL
-    FN -- low stock warning --> LAW
-    FN -. secrets .-> KV
-    WEB -. secrets .-> KV
-    LA -. planned: read stock, ask model, email .-> AI
-    LA -.-> SQL
-```
+![Architecture: Terraform deploys the resource group; sale flow through Service Bus, Function and SQL; daily Logic App to Azure OpenAI to Outlook email](screenshots/00-architecture.png)
 
 ## Files
 
@@ -85,6 +69,21 @@ After connecting to `InventoryDB`, a query returned five products with their cur
 
 Two products, Wireless Mouse and USB-C Hub, are below their minimum. They are the rows a daily restock recommendation should pick up, and they give the function's low-stock warning something real to trigger on.
 
+## Daily restock email (Logic App)
+
+Terraform creates the Logic App resource. The workflow steps were built in the Azure portal Logic App designer:
+
+| Step | Action | Key settings |
+|---|---|---|
+| 1 | Recurrence | Daily at 6:00 AM |
+| 2 | SQL Server: Execute a query (V2) | Joins `Products`, `Suppliers` and `StockMovements` for stock, minimum, unit cost, supplier, lead time and units sold in the last 30 days, lowest stock first |
+| 3 | HTTP (POST) | `https://<openai-account>.openai.azure.com/openai/deployments/gpt-5-mini/chat/completions`, query `api-version=2025-04-01-preview`, `api-key` header, body with a system prompt and the SQL rows, `max_completion_tokens` |
+| 4 | Office 365 Outlook: Send an email (V2) | Body: `body('HTTP')?['choices']?[0]?['message']?['content']` |
+
+Result from a successful run: the model flagged USB-C Hub (order 7 units, current 3 vs minimum 10, 7-day lead time) and Wireless Mouse (order 2 units, current 8 vs minimum 10), and recommended no reorder for Monitor, Laptop and Keyboard.
+
+The email noted that 30-day sales were unknown. `UnitsSoldLast30Days` came back NULL because no `SALE` movements exist yet, which is expected until the sale function is deployed and processing messages.
+
 ## Accessing the SQL database (add your IP first)
 
 After deploying and signing in, I could not connect to `InventoryDB` until I added my own public IP address to the SQL server firewall. The only rule Terraform creates is `AllowAzureServices` (`0.0.0.0`), which lets Azure services in but not a laptop.
@@ -118,6 +117,10 @@ Home IP addresses change, so repeat this if the connection starts failing later.
 | `Provider produced inconsistent result` and `ResourceNotFound` (404) right after create | Resources created by an earlier failed apply were not visible or not in state | Checked `az resource list`, re-applied |
 | `a resource with the ID ... already exists ... needs to be imported` | Failed applies left resources in Azure that were not in state | `terraform import` for the Log Analytics workspace and storage account, then `terraform apply` succeeded |
 | Could not connect to SQL after login | Client IP not in the server firewall | Added my IP (see section above) |
+| Restock email arrived blank even though every Logic App step succeeded | `gpt-5-mini` is a reasoning model and spends part of the token limit on hidden reasoning; the limit was too low, so `content` came back empty | Raised `max_completion_tokens` so the model has room left for the answer |
+| HTTP step `Unauthorized` (401) | `api-key` header was empty | Added the key from the OpenAI resource |
+| HTTP step `NotFound` (404) | URI still held a `<deployment-name>` placeholder | Got the real name with `terraform state show azurerm_cognitive_deployment.gpt4o_mini` and used `/openai/deployments/gpt-5-mini/chat/completions` |
+| PowerShell `The '<' operator is reserved for future use` | A `<your-rg>` placeholder was pasted literally | Replaced placeholders with real values, or read them from Terraform state |
 
 Import commands used:
 
@@ -135,7 +138,8 @@ Model deployment lesson: take the model name, version and SKU straight from the 
 - **Event-driven design:** Service Bus queue feeding a Python Azure Function
 - **Secrets management:** Key Vault with RBAC, managed identities and role assignments
 - **Data:** Azure SQL provisioning and firewall access
-- **AI services:** Azure OpenAI account and model deployment, including picking a supported model and SKU
+- **AI services:** Azure OpenAI account and model deployment, including picking a supported model and SKU, and calling the chat completions API
+- **Workflow automation:** Logic Apps recurrence, SQL connector, HTTP action, Office 365 Outlook connector and workflow expressions
 - **Troubleshooting:** regional restrictions, quota limits, deprecated models, state drift and `terraform import`
 
 ## Security Notes
@@ -154,8 +158,10 @@ terraform destroy
 ## Follow-up Labs
 
 - Confirm the `StockMovements` table exists, since the function writes to it
-- Deploy `function_app/` to the function app and send a test sale message that drops a product's stock
-- Build the Logic App workflow: read low-stock rows, call the OpenAI deployment, email the result
+- Deploy `function_app/` to the function app and send a test sale message with `send_test.py` that drops a product's stock
+- Define the Logic App workflow in code (Terraform or an ARM template) instead of only the portal designer
+- Store the OpenAI key for the Logic App in Key Vault instead of the HTTP header
+- Format the email as HTML with line breaks and use `ISNULL(SUM(...), 0)` so products with no sales show 0
 - Replace connection strings with managed identity access for SQL and Service Bus
 - Use `var.yourname` for the SQL server name
 - Add a Log Analytics query showing low-stock warnings
