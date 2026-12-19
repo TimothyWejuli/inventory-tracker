@@ -1,0 +1,5 @@
+yourname           = "timothy"
+location           = "West US 3"
+sql_admin_login    = "sqladmin"
+sql_admin_password = "use-a-long-random-password"
+alert_email        = "you@example.com"
